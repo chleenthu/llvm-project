@@ -73,6 +73,22 @@ static cl::opt<bool>
                      "there, chosen among the options recorded on its live "
                      "range. Implies -custom-remat"));
 
+// Float inverses are off by default: y = x * k gives back x = y / k only while
+// k is finite and nonzero (k == 0 makes it 0 / 0 = NaN, e.g. RoPE at position
+// 0 where sin = 0, or a masked-off lane loaded as 0), y = x + k loses x to
+// rounding when |k| >> |x|, and an overflow to inf is not undone.
+// Each round rebuilds the block model and scores every option, so a block with
+// thousands of instructions (e.g. a sort network of slides) allowed 2 * N + 16
+// rounds could take hours; the rounds are also capped at this count.
+static cl::opt<unsigned> ReverseMaxRounds(
+    "custom-reverse-max-rounds", cl::init(512), cl::Hidden,
+    cl::desc("With -custom-reverse, at most this many rebuilds per block"));
+
+static cl::opt<bool> ReverseFloat(
+    "custom-reverse-float", cl::init(false), cl::Hidden,
+    cl::desc("With -custom-reverse, also invert float FADD/FSUB/FMUL/FDIV "
+             "(not exact: NaN for a zero or infinite operand, rounding)"));
+
 ExpandPseudos::ExpandPseudos() : MachineFunctionPass(ID) {
   initializeExpandPseudosPass(*PassRegistry::getPassRegistry());
 }
@@ -1342,8 +1358,10 @@ bool ExpandPseudos::ProcessRematLoads(MachineFunction &MF) {
 //
 // The paper ignores precision ("we make the abstract approximation that the
 // operations are reversible"); here integer ADD/SUB/RSUB/XOR are exact under
-// wraparound, while the float ops (FADD/FSUB/FMUL/FDIV) round like the paper
-// accepts. Integer MUL and shifts lose bits and are not reversed.
+// wraparound and are the only ones inverted by default. The float ops
+// (FADD/FSUB/FMUL/FDIV) are inverted only with -custom-reverse-float: they
+// round, and a zero or infinite K gives NaN (x * 0 / 0). Integer MUL and
+// shifts lose bits and are not reversed.
 
 namespace {
 // v at operand Vs (2 = vs2, 3 = vs1/rs1/imm) of Y = Mn(vs2, vs1) is
@@ -3369,7 +3387,7 @@ bool ExpandPseudos::ProcessReverseRematChain(MachineFunction &MF) {
     while (true) {
       BM.build(MBB, *MRI, *TRI, LiveOuts[&MBB]);
       if (!MaxRounds)
-        MaxRounds = 2 * BM.Instrs.size() + 16;
+        MaxRounds = std::min<unsigned>(2 * BM.Instrs.size() + 16, ReverseMaxRounds);
       if (++Rounds > MaxRounds)
         break;
 
@@ -3530,8 +3548,11 @@ bool ExpandPseudos::ProcessReverseRematChain(MachineFunction &MF) {
               Plan.Ins.push_back({Y, QPos + 1, {{Op->Opcode, YIdx}}});
               if (KIsReg)
                 Plan.Ins.push_back({KOp.getReg(), QPos, {{Op->Opcode, KIdx}}});
-              // Integer ADD/SUB/RSUB/XOR invert exactly; the float ops round.
+              // Integer ADD/SUB/RSUB/XOR invert exactly; the float ops round
+              // and break on a zero / infinite K, so need -custom-reverse-float.
               Plan.Exact = !TII->getName(Op->Opcode).starts_with("PseudoVF");
+              if (!Plan.Exact && !ReverseFloat)
+                continue;
               Plan.Valid = makeRange(vlOperand(*Q), log2SEWOf(*Q),
                                      TII->get(Op->Opcode),
                                      1u << log2SEWOf(*Q));
